@@ -614,3 +614,165 @@ fn plural_arm_covers_recipient_class_not_just_niko() {
         other => panic!("expected BecomeCopy, got {other:#?}"),
     }
 }
+
+/// CR 111.10e: Casting Niko, Light of Hope (full verbatim DSK Oracle text) and
+/// resolving its ETB trigger must create two colorless `Enchantment — Shard`
+/// tokens (NOT `Artifact — Shard`) with `{2}, Sacrifice this token: Scry 1,
+/// then draw a card.` attached and activatable through the real game pipeline.
+#[test]
+fn niko_etb_creates_enchantment_shard_tokens_and_activates_scry_draw() {
+    use engine::types::card_type::CoreType;
+    use engine::types::mana::ManaCost;
+
+    let full_oracle = format!(
+        "When Niko enters, create two Shard tokens. (They're enchantments with \"{{2}}, Sacrifice this token: Scry 1, then draw a card.\")\n{NIKO_ABILITY}"
+    );
+
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_card_to_library_top(P0, "Island");
+    scenario.add_card_to_library_top(P0, "Plains");
+    let niko = scenario
+        .add_creature_to_hand_from_oracle(P0, "Niko, Light of Hope", 3, 4, &full_oracle)
+        .as_legendary()
+        .with_mana_cost(ManaCost::zero())
+        .id();
+    fund_two(&mut scenario);
+
+    let mut runner = scenario.build();
+    // Cast Niko, resolve the creature spell, then resolve its ETB trigger.
+    runner.cast(niko).resolve();
+    if !runner.state().stack.is_empty() {
+        runner.resolve_top();
+    }
+
+    let shard_ids: Vec<ObjectId> = runner
+        .state()
+        .objects
+        .values()
+        .filter(|obj| {
+            obj.is_token
+                && obj.zone == Zone::Battlefield
+                && obj.controller == P0
+                && obj.name == "Shard"
+        })
+        .map(|obj| obj.id)
+        .collect();
+    assert_eq!(
+        shard_ids.len(),
+        2,
+        "CR 111.10e: Niko's ETB must create two Shard tokens on the battlefield, got {shard_ids:?}"
+    );
+
+    for &shard_id in &shard_ids {
+        let shard = runner
+            .state()
+            .objects
+            .get(&shard_id)
+            .expect("Shard token exists");
+        assert_eq!(
+            shard.card_types.core_types,
+            vec![CoreType::Enchantment],
+            "CR 111.10e: Shard token must be an Enchantment (not Artifact), got {:?}",
+            shard.card_types.core_types
+        );
+        assert_eq!(
+            shard.card_types.subtypes,
+            vec!["Shard".to_string()],
+            "CR 111.10e: Shard token must carry the Shard subtype"
+        );
+        assert!(
+            shard.color.is_empty(),
+            "CR 111.10e: Shard token is colorless"
+        );
+        assert_eq!(
+            shard.power, None,
+            "Shard token is a noncreature enchantment"
+        );
+        assert_eq!(
+            shard.toughness, None,
+            "Shard token is a noncreature enchantment"
+        );
+    }
+
+    // Activate `{2}, Sacrifice this token: Scry 1, then draw a card.` on one Shard.
+    let hand_before = runner.state().players[0].hand.len();
+    let shard_to_sac = shard_ids[0];
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: shard_to_sac,
+            ability_index: 0,
+            payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+        })
+        .expect("CR 111.10e: Shard token's sacrifice ability must be activatable");
+
+    let mut saw_scry = false;
+    for _ in 0..12 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::ScryChoice { cards, .. } => {
+                assert_eq!(cards.len(), 1, "CR 111.10e: Shard ability scries 1");
+                saw_scry = true;
+                runner
+                    .act(GameAction::SelectCards { cards })
+                    .expect("keeping scried card on top must succeed");
+            }
+            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => break,
+            WaitingFor::Priority { .. } => {
+                runner
+                    .act(GameAction::PassPriority)
+                    .expect("passing priority must succeed");
+            }
+            other => panic!("unexpected prompt while resolving Shard ability: {other:?}"),
+        }
+    }
+    assert!(saw_scry, "CR 111.10e: Shard ability must prompt Scry 1");
+
+    assert!(
+        !runner.state().battlefield.contains(&shard_to_sac),
+        "sacrificed Shard token must leave the battlefield"
+    );
+    assert_eq!(
+        runner.state().players[0].hand.len(),
+        hand_before + 1,
+        "CR 111.10e: Shard ability must draw a card after scrying 1"
+    );
+
+    // Also verify Niko Aris's verbatim KHM Oracle text (`create X Shard tokens`
+    // ETB trigger and `[−1]: Create a Shard token.` loyalty ability) emits
+    // `["Enchantment", "Shard"]` through real card-name normalization and
+    // source-scoped registry lookup.
+    let niko_aris_parsed = parse_oracle_text(
+        "When Niko Aris enters, create X Shard tokens. (They're enchantments with \"{2}, Sacrifice this token: Scry 1, then draw a card.\")\n\
+         [+1]: Up to one target creature you control can't be blocked this turn. Whenever that creature deals damage this turn, return it to its owner's hand.\n\
+         [−1]: Niko Aris deals 2 damage to target tapped creature for each card you've drawn this turn.\n\
+         [−1]: Create a Shard token.",
+        "Niko Aris",
+        &[],
+        &["Legendary".into(), "Planeswalker".into()],
+        &["Niko".into()],
+    );
+    let etb_types = niko_aris_parsed
+        .triggers
+        .iter()
+        .find_map(|t| match t.execute.as_deref().map(|a| &*a.effect) {
+            Some(Effect::Token { name, types, .. }) if name == "Shard" => Some(types.clone()),
+            _ => None,
+        })
+        .expect("ETB trigger must produce a Shard token effect");
+    assert_eq!(
+        etb_types,
+        vec!["Enchantment".to_string(), "Shard".to_string()]
+    );
+    let loyalty_types = niko_aris_parsed
+        .abilities
+        .iter()
+        .find_map(|a| match &*a.effect {
+            Effect::Token { name, types, .. } if name == "Shard" => Some(types.clone()),
+            _ => None,
+        })
+        .expect("loyalty ability must produce a Shard token effect");
+    assert_eq!(
+        loyalty_types,
+        vec!["Enchantment".to_string(), "Shard".to_string()]
+    );
+}

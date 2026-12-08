@@ -2014,7 +2014,6 @@ fn known_named_token_identity(
         "map" => "Map",
         "powerstone" => "Powerstone",
         "junk" => "Junk",
-        "shard" => "Shard",
         "gold" => "Gold",
         "lander" => "Lander",
         "mutagen" => "Mutagen",
@@ -4838,6 +4837,30 @@ mod tests {
             assert_eq!(name, descriptor);
             assert_eq!(types, expected);
         }
+    }
+
+    /// CR 111.10e: Shard tokens fall through to `known_registry_token_identity`
+    /// (`known-tokens.toml`) rather than the inline artifact match, so both
+    /// direct identity lookup and end-to-end token clause parsing (Niko, Light
+    /// of Hope / Niko Aris) emit Enchantment — Shard rather than Artifact — Shard.
+    #[test]
+    fn shard_token_clause_parses_as_enchantment() {
+        let (identity_name, identity_types) =
+            known_named_token_identity("Shard", None).expect("Shard must resolve via registry");
+        assert_eq!(identity_name, "Shard");
+        assert_eq!(
+            identity_types,
+            vec!["Enchantment".to_string(), "Shard".to_string()]
+        );
+
+        let clause = "Create two Shard tokens.";
+        let effect = try_parse_token(&clause.to_lowercase(), clause, &mut ParseContext::default())
+            .expect("Shard token clause must parse");
+        let Effect::Token { name, types, .. } = effect else {
+            panic!("expected Effect::Token, got {effect:?}");
+        };
+        assert_eq!(name, "Shard");
+        assert_eq!(types, vec!["Enchantment".to_string(), "Shard".to_string()]);
     }
 }
 
